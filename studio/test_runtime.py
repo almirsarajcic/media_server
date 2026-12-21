@@ -346,6 +346,17 @@ class RuntimeTests(unittest.TestCase):
         killpg.assert_not_called()
         self.assertEqual(children, {})
 
+    def test_stop_children_uses_sigint_for_bazarr_and_waits_for_process_group(self):
+        process = Mock(pid=4322)
+        process.poll.side_effect = [None, 0, 0, 0]
+        with patch.object(m.os, 'killpg') as killpg, \
+                patch.object(m, 'process_group_exists', side_effect=[True, False, False]), \
+                patch.object(m.time, 'sleep'):
+            children = {'bazarr': (process, None)}
+            m.stop_children(children)
+        killpg.assert_called_once_with(4322, m.signal.SIGINT)
+        self.assertEqual(children, {})
+
 
     def test_temporary_hold_releases_only_new_group_holds_after_real_boot(self):
         lifecycle = {

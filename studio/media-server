@@ -1023,7 +1023,7 @@ def save_json(path, value, private=False):
 def disk_info(identifier):
     result = subprocess.run(
         ["/usr/sbin/diskutil", "info", "-plist", str(identifier)],
-        capture_output=True, timeout=12,
+        capture_output=True, timeout=15,
     )
     if result.returncode:
         raise RuntimeError("Expected media volume is unavailable")
@@ -1084,19 +1084,55 @@ def storage_paths_check(profile):
 
 
 _STORAGE_PROBE = None
-_STORAGE_PROBE_TIMEOUT = 8.0
+_STORAGE_PROBE_TIMEOUT = 10.0
+_STORAGE_TIMEOUT_THRESHOLD = 3
 _STORAGE_PROBE_CODE = """
-import json, pathlib, runpy, sys
-controller = runpy.run_path(sys.argv[1])
+import json, os, pathlib, sys
 request = json.load(sys.stdin)
-controller['storage_paths_check'].__globals__['ROOT'] = pathlib.Path(request['root'])
+root = pathlib.Path(request['root'])
+profile = request['profile']
 try:
-    controller['storage_paths_check'](request['profile'])
-except (OSError, RuntimeError, ValueError) as error:
+    expected_mount = pathlib.Path(profile['mountpoint'])
+    device = expected_mount.stat().st_dev
+    media = pathlib.Path(profile['media_root'])
+    if profile['mode'] == 'external' and not media.resolve().is_relative_to(expected_mount.resolve()):
+        raise RuntimeError('Media root is outside the verified volume')
+    if profile['mode'] == 'external' and (root / 'media').resolve() != media.resolve():
+        raise RuntimeError('Stable application media path does not point to the verified external root')
+    marker = media / '.media-server-storage'
+    if not marker.is_file() or marker.read_text().strip() != profile['marker']:
+        raise RuntimeError('Media storage marker is missing or does not match')
+    for name in ('movies', 'tv', 'downloads'):
+        directory = media / name
+        if not directory.is_dir() or directory.stat().st_dev != device:
+            raise RuntimeError('Required media directory is missing or on a different volume: ' + name)
+        if not directory.resolve().is_relative_to(media.resolve()):
+            raise RuntimeError('Media directory points outside the verified media root')
+        if not os.access(directory, os.W_OK):
+            raise RuntimeError('Required media directory is not writable: ' + name)
+except (OSError, RuntimeError, ValueError, KeyError) as error:
     print(json.dumps({'error': str(error)}))
     raise SystemExit(1)
 print('{}')
 """
+
+
+def is_transient_storage_timeout(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return True
+    return str(error) in (
+        'Media filesystem verification timed out',
+        'Media filesystem verification is still blocked',
+    )
+
+
+def should_tolerate_storage_timeout(error, has_children, maintenance, consecutive_timeouts):
+    return (
+        bool(has_children)
+        and not maintenance
+        and is_transient_storage_timeout(error)
+        and consecutive_timeouts + 1 < _STORAGE_TIMEOUT_THRESHOLD
+    )
 
 
 def bounded_storage_paths_check(profile):
@@ -1146,16 +1182,22 @@ def bounded_storage_paths_check(profile):
 
 def stop_children(children):
     """Only our own process groups; no dependence on a removed media volume."""
-    for process, _ in children.values():
+    active_pgids = set()
+    for name, (process, _) in children.items():
         if process.poll() is None:
+            active_pgids.add(process.pid)
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(process.pid, graceful_signal(name))
     deadline = time.monotonic() + 20
-    while any(p.poll() is None for p, _ in children.values()) and time.monotonic() < deadline:
+    while any(
+        p.poll() is None or (p.pid in active_pgids and process_group_exists(p.pid))
+        for p, _ in children.values()
+    ) and time.monotonic() < deadline:
         time.sleep(0.2)
     for process, _ in children.values():
-        # A live Popen child has not been reaped, so its PID cannot have been reused.
-        if process.poll() is None:
+        # A live Popen child or an active process group whose leader was live at entry
+        # cannot have had its PID/PGID reused by another process.
+        if process.poll() is None or (process.pid in active_pgids and process_group_exists(process.pid)):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1763,6 +1805,8 @@ def supervise():
     last_health = 0
     endpoints = {}
     operation_lock_handle = None
+    storage_timeouts = 0
+    last_state = None
     def stop_signal(_signum, _frame):
         nonlocal stopping
         stopping = True
@@ -1776,6 +1820,7 @@ def supervise():
                     raise RuntimeError('Intentional maintenance stop')
                 profile = json.loads((ROOT / "state/storage.json").read_text())
                 storage_check(profile, mount=True)
+                storage_timeouts = 0
                 services = json.loads((ROOT / "state/services.json").read_text())
                 if not services:
                     raise RuntimeError("No native media applications are configured")
@@ -1866,33 +1911,47 @@ def supervise():
                          "intentional_stops": sorted(held_targets),
                          "control_operation": operation or lifecycle.get('last_result'),
                          "resume_on_boot_hold": lifecycle.get('resume_on_boot')}
+                last_state = state
             except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-                lifecycle = load_lifecycle()
-                operation = lifecycle.get('operation')
-                pending_control = bool(operation and operation.get('status') == 'pending')
-                emergency_storage_failure = str(exc) != 'Intentional maintenance stop' and (
-                    not pending_control or is_storage_gate_failure(exc))
-                if emergency_storage_failure:
-                    # Retain the existing hard-stop safety for a failed storage gate.
-                    stop_children(children)
+                maintenance = (ROOT / 'state/maintenance').exists()
+                if should_tolerate_storage_timeout(exc, bool(children), maintenance, storage_timeouts):
+                    storage_timeouts += 1
+                    message = (f"Transient storage verification timeout ({storage_timeouts}/{_STORAGE_TIMEOUT_THRESHOLD}); "
+                               f"keeping running services while retrying: {exc}")
+                    state = dict(last_state) if isinstance(last_state, dict) else {
+                        "phase": "degraded", "supervisor_pid": os.getpid(),
+                        "apps": {n: p.pid for n, (p, _) in children.items() if n in MEDIA_SERVICE_IDS},
+                    }
+                    state["storage_warning"] = message
                 else:
-                    # A maintenance request must never turn an in-flight graceful request into SIGKILL.
-                    for name, (proc, _) in children.items():
-                        if proc.poll() is None:
-                            with contextlib.suppress(ProcessLookupError):
-                                os.killpg(proc.pid, graceful_signal(name))
-                    for name, (proc, _) in list(children.items()):
-                        if proc.poll() is not None and not process_group_exists(proc.pid):
-                            with contextlib.suppress(Exception):
-                                proc.wait(timeout=0)
-                            children.pop(name, None)
-                message = "Media startup blocked: " + str(exc)
-                state = {"phase": "maintenance" if (ROOT / 'state/maintenance').exists() else "blocked", "reason": str(exc),
-                         "supervisor_pid": os.getpid(), "apps": {n: p.pid for n, (p, _) in children.items() if n in MEDIA_SERVICE_IDS},
-                         "services": lifecycle_service_status(set(MEDIA_SERVICE_IDS), children, {}, lifecycle, restart_after),
-                         "intentional_stops": sorted(set(lifecycle.get('service_stops', [])) | set(lifecycle.get('media_stops', []))),
-                         "control_operation": operation or lifecycle.get('last_result'),
-                         "resume_on_boot_hold": lifecycle.get('resume_on_boot')}
+                    storage_timeouts = 0
+                    lifecycle = load_lifecycle()
+                    operation = lifecycle.get('operation')
+                    pending_control = bool(operation and operation.get('status') == 'pending')
+                    emergency_storage_failure = str(exc) != 'Intentional maintenance stop' and (
+                        not pending_control or is_storage_gate_failure(exc))
+                    if emergency_storage_failure:
+                        # Retain the existing hard-stop safety for a failed storage gate.
+                        stop_children(children)
+                    else:
+                        # A maintenance request must never turn an in-flight graceful request into SIGKILL.
+                        for name, (proc, _) in children.items():
+                            if proc.poll() is None:
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.killpg(proc.pid, graceful_signal(name))
+                        for name, (proc, _) in list(children.items()):
+                            if proc.poll() is not None and not process_group_exists(proc.pid):
+                                with contextlib.suppress(Exception):
+                                    proc.wait(timeout=0)
+                                children.pop(name, None)
+                    message = "Media startup blocked: " + str(exc)
+                    state = {"phase": "maintenance" if maintenance else "blocked", "reason": str(exc),
+                             "supervisor_pid": os.getpid(), "apps": {n: p.pid for n, (p, _) in children.items() if n in MEDIA_SERVICE_IDS},
+                             "services": lifecycle_service_status(set(MEDIA_SERVICE_IDS), children, {}, lifecycle, restart_after),
+                             "intentional_stops": sorted(set(lifecycle.get('service_stops', [])) | set(lifecycle.get('media_stops', []))),
+                             "control_operation": operation or lifecycle.get('last_result'),
+                             "resume_on_boot_hold": lifecycle.get('resume_on_boot')}
+                    last_state = None
             if message != last_message:
                 print(message, flush=True); last_message = message
             state["checked_at"] = time.time()

@@ -129,3 +129,14 @@ class ProbeStorageSafetyTests(unittest.TestCase):
  def test_probe_failure_remains_storage_failure_during_pending_control(self):
   for message in ('Media filesystem verification timed out', 'Media filesystem verification is still blocked', 'Media filesystem verification failed'):
    self.assertTrue(m.is_storage_gate_failure(RuntimeError(message)))
+
+ def test_transient_timeout_tolerated_only_for_running_stack_below_threshold(self):
+  timeout_err = m.subprocess.TimeoutExpired(['diskutil'], 15)
+  probe_err = RuntimeError('Media filesystem verification timed out')
+  wrong_uuid = RuntimeError('Media volume UUID does not match')
+  self.assertTrue(m.should_tolerate_storage_timeout(timeout_err, True, False, 0))
+  self.assertTrue(m.should_tolerate_storage_timeout(probe_err, True, False, 1))
+  self.assertFalse(m.should_tolerate_storage_timeout(timeout_err, True, False, m._STORAGE_TIMEOUT_THRESHOLD - 1))
+  self.assertFalse(m.should_tolerate_storage_timeout(timeout_err, False, False, 0))
+  self.assertFalse(m.should_tolerate_storage_timeout(timeout_err, True, True, 0))
+  self.assertFalse(m.should_tolerate_storage_timeout(wrong_uuid, True, False, 0))
