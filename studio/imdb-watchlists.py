@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IMDb-to-Sonarr list bridge; served only on loopback."""
+"""Private IMDb-to-Sonarr/Radarr list bridge; served only on Studio loopback."""
 import argparse
 import fcntl
 import json
@@ -14,6 +14,8 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path.home() / '.local/share/media-server'
+SERIES_TYPES = ('tvSeries', 'tvMiniSeries')
+MOVIE_TYPES = ('movie', 'tvMovie', 'tvSpecial', 'video', 'short')
 QUERY = '''query($userId: ID!, $after: String) {
  predefinedList(classType: WATCH_LIST, userId:$userId) {
   titleListItemSearch(first:250, after:$after, sort:{by:LIST_ORDER, order:ASC}) {
@@ -73,7 +75,7 @@ def resolve(title, key):
     exact = [c for c in candidates if c.get('imdbId') == imdb_id and c.get('tvdbId')]
     if len(exact) == 1:
         return exact[0]['tvdbId']
-    # Fall back to TVMaze when Sonarr cannot resolve a unique match.
+    # IMDb has separate Blackadder season titles; TVMaze maps these to one TVDB series.
     try:
         show = request('https://api.tvmaze.com/lookup/shows?' + urllib.parse.urlencode({'imdb': imdb_id}))
     except urllib.error.HTTPError as error:
@@ -83,11 +85,32 @@ def resolve(title, key):
     return (show.get('externals') or {}).get('thetvdb') or None
 
 
+def resolve_movie(title, key):
+    imdb_id = title['id']
+    url = 'http://127.0.0.1:7878/api/v3/movie/lookup?'
+    candidates = request(url + urllib.parse.urlencode({'term': 'imdb:' + imdb_id}),
+                         headers={'X-Api-Key': key})
+    exact = [c for c in candidates if c.get('imdbId') == imdb_id and c.get('tmdbId')]
+    if len(exact) == 1:
+        return int(exact[0]['tmdbId'])
+    return None
+
+
+def load_radarr_library_map(key):
+    movies = request('http://127.0.0.1:7878/api/v3/movie', headers={'X-Api-Key': key})
+    return {m['imdbId']: int(m['tmdbId']) for m in movies if m.get('imdbId') and m.get('tmdbId')}
+
+
 def refresh(config):
-    key = ET.parse(ROOT / 'state/sonarr/config.xml').findtext('ApiKey')
+    sonarr_key = ET.parse(ROOT / 'state/sonarr/config.xml').findtext('ApiKey')
+    radarr_cfg = ROOT / 'state/radarr/config.xml'
+    radarr_key = ET.parse(radarr_cfg).findtext('ApiKey') if radarr_cfg.exists() else None
     directory = ROOT / 'checks/imdb-watchlists'
     cache_path = directory / 'mappings.json'
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    movie_cache_path = directory / 'movie-mappings.json'
+    movie_cache = json.loads(movie_cache_path.read_text()) if movie_cache_path.exists() else {}
+    radarr_library = None
     report = {'checked_at': time.time(), 'lists': {}}
     for entry in config['lists']:
         uid = entry['userId']
@@ -95,11 +118,11 @@ def refresh(config):
             titles = read_watchlist(uid)
             shows, unresolved, ids = [], [], set()
             for title in titles:
-                if title['titleType']['id'] not in ('tvSeries', 'tvMiniSeries'):
+                if title['titleType']['id'] not in SERIES_TYPES:
                     continue
                 tvdb = config.get('tvdbOverrides', {}).get(title['id']) or cache.get(title['id'])
                 if not tvdb:
-                    tvdb = resolve(title, key)
+                    tvdb = resolve(title, sonarr_key)
                     if tvdb:
                         cache[title['id']] = tvdb
                 if tvdb and tvdb not in ids:
@@ -112,10 +135,39 @@ def refresh(config):
             save(directory / (uid + '.json'), snapshot)
             report['lists'][uid] = {k: v for k, v in snapshot.items() if k != 'items'}
             report['lists'][uid]['series_count'] = len(shows)
+            if radarr_key:
+                try:
+                    if radarr_library is None:
+                        radarr_library = load_radarr_library_map(radarr_key)
+                        movie_cache.update(radarr_library)
+                    movies, unresolved_movies, tmdb_ids = [], [], set()
+                    for title in titles:
+                        if title['titleType']['id'] not in MOVIE_TYPES:
+                            continue
+                        tmdb = config.get('tmdbOverrides', {}).get(title['id']) or movie_cache.get(title['id'])
+                        if not tmdb:
+                            tmdb = resolve_movie(title, radarr_key)
+                            if tmdb:
+                                movie_cache[title['id']] = tmdb
+                        if tmdb and tmdb not in tmdb_ids:
+                            tmdb_ids.add(tmdb)
+                            movies.append({'id': tmdb, 'imdb_id': title['id'], 'title': title['titleText']['text']})
+                        elif not tmdb:
+                            unresolved_movies.append({'imdbId': title['id'], 'title': title['titleText']['text']})
+                    movie_snapshot = {'updated_at': time.time(), 'items': movies,
+                                      'unresolved': unresolved_movies, 'source_count': len(titles)}
+                    save(directory / ('movies-' + uid + '.json'), movie_snapshot)
+                    report['lists'][uid]['movie_count'] = len(movies)
+                    report['lists'][uid]['unresolved_movies'] = unresolved_movies
+                except Exception as error:
+                    # Keep the previous movie feed when Radarr lookup fails.
+                    report['lists'][uid]['movie_error'] = type(error).__name__ + ': ' + str(error)
         except Exception as error:
             # Keep the entire previous feed when any upstream or lookup request fails.
             report['lists'][uid] = {'error': type(error).__name__ + ': ' + str(error)}
     save(cache_path, cache)
+    if radarr_key:
+        save(movie_cache_path, movie_cache)
     save(directory / 'status.json', report)
     print(json.dumps(report), flush=True)
     return report
@@ -126,11 +178,16 @@ def serve(config):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            uid = self.path.removeprefix('/').removesuffix('.json')
+            if self.path.startswith('/movies/'):
+                uid = self.path.removeprefix('/movies/').removesuffix('.json')
+                prefix = 'movies-'
+            else:
+                uid = self.path.removeprefix('/').removesuffix('.json')
+                prefix = ''
             if uid not in allowed:
                 self.send_error(404)
                 return
-            path = ROOT / 'checks/imdb-watchlists' / (uid + '.json')
+            path = ROOT / 'checks/imdb-watchlists' / (prefix + uid + '.json')
             if not path.exists():
                 self.send_error(503, 'No successful IMDb snapshot yet')
                 return
@@ -166,5 +223,5 @@ if __name__ == '__main__':
         configuration = json.loads((ROOT / 'state/imdb-watchlists.json').read_text())
         if args.once:
             report = refresh(configuration)
-            raise SystemExit(int(any('error' in v for v in report['lists'].values())))
+            raise SystemExit(int(any('error' in v or 'movie_error' in v for v in report['lists'].values())))
         serve(configuration)
