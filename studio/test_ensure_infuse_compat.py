@@ -129,6 +129,53 @@ class InfuseCompatTests(unittest.TestCase):
             self.assertEqual(movie_file.read_bytes(), b'converted-mp4-bytes')
             self.assertEqual(dl_file.read_bytes(), b'original-download-bytes')
 
+    def test_bundled_english_srt_imported_ad_stripped_and_forced_rejected(self):
+        def make_srt(n_cues, prefix_ads=True):
+            blocks = []
+            idx = 1
+            if prefix_ads:
+                blocks.append(f'{idx}\n00:00:02,000 --> 00:00:06,000\nDownloaded from\nYTS.MX')
+                idx += 1
+            for i in range(n_cues):
+                sec = 10 + i * 2
+                h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+                blocks.append(f'{idx}\n{h:02d}:{m:02d}:{s:02d},000 --> {h:02d}:{m:02d}:{s:02d},900\nThe man and you have what this is for.')
+                idx += 1
+            return '\n\n'.join(blocks) + '\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / 'downloads' / 'Film.2025'
+            subs_dir = dl_dir / 'Subs'
+            mov_dir = root / 'movies' / 'Film (2025)'
+            subs_dir.mkdir(parents=True)
+            mov_dir.mkdir(parents=True)
+
+            dl_vid = dl_dir / 'Film.2025.mp4'
+            dl_vid.write_bytes(b'video')
+            (dl_dir / 'Film.2025.srt').write_text(make_srt(3, prefix_ads=False), encoding='utf-8')
+            (subs_dir / 'Forced.eng.srt').write_text(make_srt(60, prefix_ads=False), encoding='utf-8')
+            (subs_dir / 'English.srt').write_text(make_srt(60, prefix_ads=True), encoding='utf-8')
+            mov_vid = mov_dir / 'Film (2025).mp4'
+            mov_vid.write_bytes(b'video')
+
+            compat_probe = {
+                'format': {'duration': '120.0'},
+                'streams': [
+                    {'index': 0, 'codec_type': 'video', 'codec_name': 'h264', 'pix_fmt': 'yuv420p'},
+                    {'index': 1, 'codec_type': 'audio', 'codec_name': 'aac'},
+                ],
+            }
+            with patch.object(mod, 'ROOT', root), patch.object(mod, 'probe_media', return_value=compat_probe):
+                res = mod.convert_file(mov_vid, source_path=dl_vid)
+
+            self.assertEqual(res['status'], 'subtitle_imported')
+            out_srt = mov_dir / 'Film (2025).en.srt'
+            self.assertTrue(out_srt.is_file())
+            content = out_srt.read_text(encoding='utf-8')
+            self.assertNotIn('YTS.MX', content)
+            self.assertTrue(content.startswith('1\n00:00:10,000'))
+
 
 if __name__ == '__main__':
     unittest.main()
