@@ -1,5 +1,15 @@
 # Apple TV playback
 
+## Infuse Free direct play (current primary path)
+
+Infuse Free on Apple TV direct-plays `MP4`/`M4V`/`MOV` containers with 8-bit `H.264` (`yuv420p`) video and `AAC` audio with no paywall. AC3, EAC3, DTS, TrueHD, HEVC, and AV1 trigger the Infuse Pro prompt.
+
+- **Arrival conversion:** [ensure-infuse-compat.py](../studio/ensure-infuse-compat.py) is wired as a Radarr and Sonarr `On Download`/`On Upgrade` Custom Script. It keeps 8-bit H.264 via stream copy (`-c:v copy`), hardware-transcodes other codecs with `h264_videotoolbox -q:v 65 -pix_fmt yuv420p`, keeps AAC audio or encodes with `aac_at`, preserves hardlinked download files for seeding via atomic `os.replace`, imports bundled or embedded English SRTs, and refreshes Radarr, Sonarr, Bazarr, and Jellyfin.
+- **Acquisition preference:** Radarr and Sonarr Custom Formats (`Prefer H.264`, `Prefer AAC`) steer grabs toward direct-play releases so most arrivals need zero video transcoding.
+- **Verification:** Run `ensure-infuse-compat.py --dry-run --scan <dir>` to confirm zero incompatible files remain.
+
+## Earlier Swiftfin observation (1 November 2026)
+
 On 1 November 2026, the working configuration for the tested Apple TV HD and normal Swiftfin 1.6.1 app was:
 
 - Video Player Type: **Swiftfin**

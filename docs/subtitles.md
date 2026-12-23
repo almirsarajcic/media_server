@@ -15,6 +15,22 @@ Inputs: the healthy native apps, existing Bazarr/provider credentials, the media
 5. In Jellyfin's intended user's subtitle settings, select **English**, **Always Play**, and turn off remembering prior subtitle selections. Current API values are `SubtitleLanguagePreference=eng`, `SubtitleMode=Always`, `RememberSubtitleSelections=false`. Reload the client/reopen playback so it requests new defaults.
 6. Check both subtitle availability and playback. Existing embedded English tracks satisfy Bazarr's English requirement; a Croatian track cannot. Jellyfin must identify the subtitle as English and select it by default. A retained movie selected English by default and the server returned its complete English WebVTT track successfully.
 
+## Bundled SRT import and audio sync
+
+1. On Radarr and Sonarr `Download`/`Upgrade` events, [ensure-infuse-compat.py](../studio/ensure-infuse-compat.py) checks the download folder for a full release-matched English `.srt` (rejecting tiny forced tracks under 50 cues and non-English files), strips torrent/site ads, writes `<stem>.en.srt` if none exists, falls back to embedded English text tracks, and notifies Bazarr (`scan-disk`) and Jellyfin (`Library/Refresh`). This preserves edition-matched timing (REPACK, Director's Cut, Alternate Ending) before Bazarr searches online.
+2. In Bazarr Settings → Subtitles → Synchronization (`subsync`), keep:
+   - `use_subsync: true`
+   - `gss: false` (Golden Section Search searches arbitrary speed factors up to `1.10x` and corrupts sparse-dialogue tracks)
+   - `no_fix_framerate: false` (enables discrete cinema/TV ratios — `24/23.976`, `25/23.976`, `25/24` — without arbitrary `gss` warping)
+   - `max_offset_seconds: 120`, `quality_max_offset_seconds: 60`
+   - `use_subsync_movie_threshold: false`, `use_subsync_threshold: false` (sync every Bazarr-downloaded track)
+   - `general.subzero_mods: common,OCR_fixes`
+3. When diagnosing bad subtitles on a playing title:
+   - Check the active Jellyfin session (`GET /Sessions` with `Authorization: MediaBrowser Token="..."`) to get the exact file path and playback timestamp.
+   - Check the hardlinked download folder first for a bundled `.srt` before trusting a provider upload.
+   - Sample audio at start, middle, and end. Constant error is an offset; error growing linearly (`~1s` per 15 min) is a `24.000 ↔ 23.976 fps` (`1.001x`) mismatch; a jump at the end is a wrong cut.
+   - After editing an `.srt`, refresh the item in Jellyfin (`POST /Items/<id>/Refresh`) and verify the updated file's mtime and timestamps on disk.
+
 Outputs are native settings, assigned profiles and normal `.en.srt` sidecars when downloads succeed. Policy, provider and playback receipts plus before-change settings/database snapshots stay private on Studio.
 
 Failure/resume: if a title remains Wanted, inspect its profile, actual file path, English track detection, provider throttle/health and matching score. Retry through Bazarr's task UI; do not relax match quality blindly or treat a Croatian subtitle as English. Restore configuration/database snapshots only with the affected app stopped. Provider availability and matching releases are external constraints; retries cannot guarantee a subtitle that has not been published. Speech-to-text generation is a separate, unconfigured fallback with its own compute requirements.
