@@ -18,17 +18,52 @@ VIDEO_EXTS = {'.mp4', '.m4v', '.mov', '.mkv', '.avi', '.webm', '.ts', '.m2ts'}
 COMPAT_CONTAINERS = {'.mp4', '.m4v', '.mov'}
 COMPAT_PIX_FMTS = {'yuv420p', 'yuvj420p'}
 TEXT_SUB_CODECS = {'subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text'}
+ENGLISH_SIDECAR_SUFFIXES = ('.en.srt', '.en.hi.srt', '.en.sdh.srt', '.eng.srt')
 MIN_FULL_SUB_CUES = 50
-SRT_TS_RE = re.compile(r'^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}')
+MIN_MOVIE_SUB_CUES = 50
+MIN_TV_SUB_CUES = 25
+MIN_DURATION_RATIO = 0.65
+MAX_DURATION_RATIO = 1.15
+MIN_LATIN_RATIO = 0.85
+MIN_ENGLISH_WORD_RATIO = 0.12
+MIN_ENGLISH_WORD_HITS = 10
+
+SRT_TS_RE = re.compile(
+    r'^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})'
+)
 SRT_AD_RE = re.compile(
-    r'yts\.mx|yify|downloaded from|official yify|opensubtitles|subtitles by|'
-    r'ripped by|synced and corrected by|advertise your product|subscene|addic7ed|podnapisi',
+    r'yts\.mx|yify|downloaded from|official yify|opensubtitles|osdb\.link|subtitles by|'
+    r'ripped by\b|synced and corrected by|advertise your product|subscene|addic7ed|podnapisi|'
+    r'subdl\.com|subf2m|titlovi\.com|support us and become vip',
     re.I,
 )
-ENGLISH_HINT_RE = re.compile(r'\b(the|you|and|that|what|this|have|not|for|are)\b', re.I)
+EMAIL_OR_URL_RE = re.compile(r'(?:\b[\w.+-]+@[\w-]+\.[\w.-]+\b|https?://|www\.)', re.I)
+ASS_TAG_RE = re.compile(r'\{\\[^}]*\}')
+HTML_BR_RE = re.compile(r'<br\s*/?>', re.I)
+HTML_JUNK_TAG_RE = re.compile(r'</?(?:font|span|div|p|h[1-6]|script|style|a)\b[^>]*>', re.I)
+BROKEN_HTML_TAG_RE = re.compile(r'</?[a-zA-Z][^>\n]*$')
+FORMAT_TAG_RE = re.compile(r'</?(?:i|b|u)\b[^>]*>', re.I)
 ENG_FILE_RE = re.compile(r'(^|[\W_])(en|eng|english)([\W_]|$)', re.I)
 SKIP_SUB_NAME_RE = re.compile(r'(^|[\W_])(forced|commentary)([\W_]|$)', re.I)
 HI_SUB_NAME_RE = re.compile(r'(^|[\W_])(sdh|hi|cc)([\W_]|$)', re.I)
+TV_EPISODE_RE = re.compile(r'\bS\d{1,2}E\d{1,2}\b', re.I)
+NON_ENGLISH_TITLE_RE = re.compile(
+    r'\b(arabic|bosnian|bulgarian|chinese|croatian|czech|danish|dutch|estonian|finnish|'
+    r'french|german|greek|hebrew|hindi|hungarian|icelandic|indonesian|italian|japanese|'
+    r'korean|latvian|lithuanian|malay|norwegian|persian|polish|portuguese|romanian|'
+    r'russian|serbian|slovak|slovenian|spanish|swedish|thai|turkish|ukrainian|vietnamese|'
+    r'hrv|srp|bos|spa|fra|fre|deu|ger|ita|por|nld|dut|pol|rus|ara|tur|ces|cze|hun|ron|'
+    r'rum|ell|gre|heb|hin|jpn|kor|zho|chi)\b',
+    re.I,
+)
+ENGLISH_STOPWORDS = frozenset({
+    'the', 'you', 'and', 'that', 'have', 'for', 'not', 'with', 'this', 'but', 'his',
+    'from', 'they', 'her', 'she', 'will', 'my', 'one', 'all', 'would', 'there', 'their',
+    'what', 'out', 'about', 'who', 'get', 'which', 'are', 'was', 'were', 'yes', 'can',
+    'just', 'know', 'like', 'here', 'yeah', 'hey', 'come', 'right', 'well', 'now', 'your',
+    'our', 'him', 'them', 'been', 'has', 'had', 'did', 'does', 'got', 'going', 'see',
+    'think', 'want', 'look', 'good', 'don', 'didn', 'isn', 'won', 'it', 'is',
+})
 
 
 def resolve_tool(name):
@@ -64,27 +99,169 @@ def probe_media(path):
     return json.loads(proc.stdout)
 
 
-def pick_english_subtitle(streams):
-    candidates = []
+def is_tv_path(path):
+    p = Path(path)
+    if TV_EPISODE_RE.search(p.name):
+        return True
+    return any(part.lower() == 'tv' for part in p.parts)
+
+
+def parse_srt_ts_seconds(match):
+    start_s = (
+        int(match.group(1)) * 3600
+        + int(match.group(2)) * 60
+        + int(match.group(3))
+        + int(match.group(4)) / 1000.0
+    )
+    end_s = (
+        int(match.group(5)) * 3600
+        + int(match.group(6)) * 60
+        + int(match.group(7))
+        + int(match.group(8)) / 1000.0
+    )
+    return start_s, end_s
+
+
+def clean_srt_body(body):
+    body = ASS_TAG_RE.sub('', body)
+    body = HTML_BR_RE.sub('\n', body)
+    body = HTML_JUNK_TAG_RE.sub('', body)
+    body = '\n'.join(BROKEN_HTML_TAG_RE.sub('', line) for line in body.splitlines())
+    for tag in ('i', 'b', 'u'):
+        opens = len(re.findall(rf'<{tag}\b[^>]*>', body, re.I))
+        closes = len(re.findall(rf'</{tag}>', body, re.I))
+        if opens != closes:
+            body = re.sub(rf'</?{tag}\b[^>]*>', '', body, flags=re.I)
+    lines = [line.strip() for line in body.splitlines()]
+    lines = [line for line in lines if line]
+    return '\n'.join(lines)
+
+
+def _parse_and_clean_cues(raw):
+    text = raw.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not text:
+        return []
+    cleaned = []
+    for block in re.split(r'\n\s*\n', text):
+        lines = [line.rstrip() for line in block.splitlines()]
+        ts_idx = next((i for i, line in enumerate(lines) if SRT_TS_RE.match(line.strip())), None)
+        if ts_idx is None or ts_idx + 1 >= len(lines):
+            continue
+        ts_line = lines[ts_idx].strip()
+        ts_match = SRT_TS_RE.match(ts_line)
+        start_s, end_s = parse_srt_ts_seconds(ts_match)
+        raw_body = '\n'.join(lines[ts_idx + 1:]).strip()
+        if not raw_body or SRT_AD_RE.search(raw_body):
+            continue
+        if end_s <= start_s + 0.05 and EMAIL_OR_URL_RE.search(raw_body):
+            continue
+        body = clean_srt_body(raw_body)
+        if not body or SRT_AD_RE.search(body):
+            continue
+        if end_s <= start_s + 0.05 and EMAIL_OR_URL_RE.search(body):
+            continue
+        cleaned.append((ts_line, start_s, end_s, body))
+    return cleaned
+
+
+def clean_srt_text(raw):
+    cues = _parse_and_clean_cues(raw)
+    out = [f'{idx}\n{ts}\n{body}' for idx, (ts, _, _, body) in enumerate(cues, 1)]
+    return ('\n\n'.join(out) + '\n') if out else '', len(cues)
+
+
+def validate_srt_text(text, video_duration=None, is_tv=False, min_cues=None):
+    issues = []
+    if '\ufffd' in text:
+        issues.append('invalid_utf8')
+    cues = _parse_and_clean_cues(text)
+    cue_count = len(cues)
+    expected_min = min_cues if min_cues is not None else (MIN_TV_SUB_CUES if is_tv else MIN_MOVIE_SUB_CUES)
+    if cue_count < expected_min:
+        issues.append('too_few_cues')
+
+    dialogue = ' '.join(FORMAT_TAG_RE.sub(' ', body) for _, _, _, body in cues)
+    alpha_chars = [ch for ch in dialogue if ch.isalpha()]
+    latin_chars = [ch for ch in alpha_chars if 'A' <= ch <= 'Z' or 'a' <= ch <= 'z' or '\u00c0' <= ch <= '\u024f']
+    latin_ratio = (len(latin_chars) / len(alpha_chars)) if alpha_chars else 0.0
+
+    words = re.findall(r"[A-Za-z']+", dialogue.lower())
+    word_count = len(words)
+    english_hits = sum(1 for w in words if w.strip("'") in ENGLISH_STOPWORDS)
+    english_ratio = (english_hits / word_count) if word_count else 0.0
+
+    if not alpha_chars or latin_ratio < MIN_LATIN_RATIO or english_ratio < MIN_ENGLISH_WORD_RATIO or english_hits < MIN_ENGLISH_WORD_HITS:
+        issues.append('non_english')
+
+    last_cue_s = max((end_s for _, _, end_s, _ in cues), default=0.0)
+    ratio = None
+    if video_duration and video_duration > 0 and last_cue_s > 0:
+        ratio = last_cue_s / video_duration
+        if ratio < MIN_DURATION_RATIO or ratio > MAX_DURATION_RATIO:
+            issues.append('duration_ratio_mismatch')
+
+    out = [f'{idx}\n{ts}\n{body}' for idx, (ts, _, _, body) in enumerate(cues, 1)]
+    cleaned = ('\n\n'.join(out) + '\n') if out else ''
+    return {
+        'ok': not issues,
+        'issues': issues,
+        'cue_count': cue_count,
+        'last_cue_s': round(last_cue_s, 2),
+        'ratio': round(ratio, 4) if ratio is not None else None,
+        'latin_ratio': round(latin_ratio, 4),
+        'english_ratio': round(english_ratio, 4),
+        'cleaned': cleaned,
+    }
+
+
+def validate_srt_bytes(raw_bytes, video_duration=None, is_tv=False, min_cues=None):
+    try:
+        text = raw_bytes.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return {
+            'ok': False,
+            'issues': ['invalid_utf8'],
+            'cue_count': 0,
+            'last_cue_s': 0.0,
+            'ratio': None,
+            'latin_ratio': 0.0,
+            'english_ratio': 0.0,
+            'cleaned': '',
+        }
+    return validate_srt_text(text, video_duration=video_duration, is_tv=is_tv, min_cues=min_cues)
+
+
+def validate_srt_file(srt_path, video_duration=None, is_tv=False, min_cues=None):
+    return validate_srt_bytes(Path(srt_path).read_bytes(), video_duration=video_duration, is_tv=is_tv, min_cues=min_cues)
+
+
+def pick_subtitle_candidates(streams):
+    tagged = []
+    untagged = []
     for stream in streams:
         if stream.get('codec_type') != 'subtitle':
             continue
         if (stream.get('codec_name') or '').lower() not in TEXT_SUB_CODECS:
             continue
         tags = {k.lower(): str(v) for k, v in (stream.get('tags') or {}).items()}
-        lang = tags.get('language', '').lower()
-        title = tags.get('title', '').lower()
+        lang = tags.get('language', '').strip().lower()
+        title = tags.get('title', '').strip().lower()
         disp = stream.get('disposition') or {}
-        if lang not in ('eng', 'en') and 'english' not in title and 'eng' not in title:
+        if disp.get('forced') or SKIP_SUB_NAME_RE.search(title):
             continue
-        if disp.get('forced') or 'forced' in title:
-            continue
-        is_sdh = bool(disp.get('hearing_impaired')) or 'sdh' in title or 'cc' in title
-        candidates.append((1 if is_sdh else 0, stream['index']))
-    if not candidates:
-        return None
-    candidates.sort()
-    return candidates[0][1]
+        is_sdh = bool(disp.get('hearing_impaired')) or bool(HI_SUB_NAME_RE.search(title))
+        if lang in ('eng', 'en') or 'english' in title or re.search(r'\beng\b', title):
+            tagged.append((1 if is_sdh else 0, stream['index']))
+        elif lang in ('', 'und', 'unknown') and not NON_ENGLISH_TITLE_RE.search(title):
+            untagged.append((1 if is_sdh else 0, stream['index']))
+    tagged.sort()
+    untagged.sort()
+    return [(idx, True) for _, idx in tagged] + [(idx, False) for _, idx in untagged]
+
+
+def pick_english_subtitle(streams):
+    candidates = pick_subtitle_candidates(streams)
+    return candidates[0][0] if candidates else None
 
 
 def plan_conversion(path, probe):
@@ -109,9 +286,7 @@ def plan_conversion(path, probe):
     if container_ok and video_ok and audio_ok:
         return None
     target = path.with_suffix('.mp4')
-    sub_index = None
-    if not container_ok:
-        sub_index = pick_english_subtitle(streams)
+    sub_candidates = pick_subtitle_candidates(streams)
     duration = float((probe.get('format') or {}).get('duration') or 0.0)
     return {
         'source': path,
@@ -122,38 +297,36 @@ def plan_conversion(path, probe):
         'copy_audio': audio_ok,
         'video_codec': video_codec,
         'audio_codecs': [(s.get('codec_name') or '').lower() for s in audio_streams],
-        'subtitle_index': sub_index,
+        'subtitle_index': sub_candidates[0][0] if sub_candidates else None,
+        'subtitle_candidates': sub_candidates,
         'duration': duration,
     }
 
 
-def clean_srt_text(raw):
-    text = raw.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n').strip()
-    if not text:
-        return '', 0
-    cleaned = []
-    for block in re.split(r'\n\s*\n', text):
-        lines = [line.rstrip() for line in block.splitlines()]
-        ts_idx = next((i for i, line in enumerate(lines) if SRT_TS_RE.match(line.strip())), None)
-        if ts_idx is None or ts_idx + 1 >= len(lines):
-            continue
-        body = '\n'.join(lines[ts_idx + 1:]).strip()
-        if not body or SRT_AD_RE.search(body):
-            continue
-        cleaned.append((lines[ts_idx].strip(), body))
-    out = [f'{idx}\n{ts}\n{body}' for idx, (ts, body) in enumerate(cleaned, 1)]
-    return ('\n\n'.join(out) + '\n') if out else '', len(cleaned)
+def get_english_sidecars(target):
+    stem = target.stem
+    return [
+        cand for suffix in ENGLISH_SIDECAR_SUFFIXES
+        if (cand := target.with_name(f'{stem}{suffix}')).is_file()
+    ]
 
 
 def has_english_sidecar(target):
-    stem = target.stem
-    return any(
-        target.with_name(f'{stem}{suffix}').is_file()
-        for suffix in ('.en.srt', '.en.hi.srt', '.en.sdh.srt', '.eng.srt')
-    )
+    return bool(get_english_sidecars(target))
 
 
-def find_bundled_english_srt(source_path):
+def cleanup_duplicate_unlabeled_srt(target, dry_run=False):
+    if not has_english_sidecar(target):
+        return None
+    unlabeled = target.with_suffix('.srt')
+    if not unlabeled.is_file():
+        return None
+    if not dry_run:
+        unlabeled.unlink(missing_ok=True)
+    return unlabeled
+
+
+def find_bundled_english_srt(source_path, video_duration=None, is_tv=False):
     if not source_path:
         return None
     src = Path(source_path)
@@ -178,35 +351,34 @@ def find_bundled_english_srt(source_path):
     raw_candidates.sort(key=lambda item: (item[0], len(item[1].name), str(item[1])))
     for _, cand in raw_candidates:
         try:
-            raw = cand.read_text(encoding='utf-8-sig', errors='replace')
+            raw_bytes = cand.read_bytes()
         except OSError:
             continue
-        cleaned, count = clean_srt_text(raw)
-        if count < MIN_FULL_SUB_CUES:
+        check = validate_srt_bytes(raw_bytes, video_duration=video_duration, is_tv=is_tv)
+        if not check['ok']:
             continue
-        if len(ENGLISH_HINT_RE.findall(cleaned[:8000])) < 10:
-            continue
-        return cand, cleaned
+        return cand, check['cleaned']
     return None
 
 
 def write_cleaned_srt(target, cleaned_text):
     srt_path = target.with_name(f'{target.stem}.en.srt')
-    tmp_srt = target.with_name(f'.{target.stem}.infuse-compat.tmp.srt')
+    tmp_srt = target.with_name(f'.{target.stem}.infuse-compat.subtmp')
     try:
         tmp_srt.write_text(cleaned_text, encoding='utf-8')
         os.chmod(tmp_srt, 0o644)
         os.replace(tmp_srt, srt_path)
+        cleanup_duplicate_unlabeled_srt(target, dry_run=False)
         return srt_path
     except Exception:
         tmp_srt.unlink(missing_ok=True)
         return None
 
 
-def import_bundled_subtitle(source_path, target, dry_run=False):
+def import_bundled_subtitle(source_path, target, dry_run=False, video_duration=None, is_tv=False):
     if has_english_sidecar(target):
         return None
-    found = find_bundled_english_srt(source_path)
+    found = find_bundled_english_srt(source_path, video_duration=video_duration, is_tv=is_tv)
     if not found:
         return None
     cand, cleaned = found
@@ -215,31 +387,41 @@ def import_bundled_subtitle(source_path, target, dry_run=False):
     return write_cleaned_srt(target, cleaned)
 
 
-def extract_subtitle(source, target, sub_index):
+def extract_subtitle(source, target, sub_index, video_duration=None, is_tv=False):
     if has_english_sidecar(target):
         return None
-    tmp_srt = target.with_name(f'.{target.stem}.infuse-compat.tmp.srt')
+    tmp_srt = target.with_name(f'.{target.stem}.infuse-compat.subtmp')
     ffmpeg = resolve_tool('ffmpeg')
     try:
         subprocess.run(
             [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-             '-i', str(source), '-map', f'0:{sub_index}', '-c:s', 'srt', str(tmp_srt)],
+             '-i', str(source), '-map', f'0:{sub_index}', '-c:s', 'srt', '-f', 'srt', str(tmp_srt)],
             check=True,
             capture_output=True,
             text=True,
         )
         if tmp_srt.stat().st_size > 0:
-            raw = tmp_srt.read_text(encoding='utf-8-sig', errors='replace')
-            cleaned, count = clean_srt_text(raw)
+            raw_bytes = tmp_srt.read_bytes()
             tmp_srt.unlink(missing_ok=True)
-            if count > 0:
-                return write_cleaned_srt(target, cleaned)
+            check = validate_srt_bytes(raw_bytes, video_duration=video_duration, is_tv=is_tv)
+            if check['ok']:
+                return write_cleaned_srt(target, check['cleaned'])
             return None
         tmp_srt.unlink(missing_ok=True)
         return None
     except Exception:
         tmp_srt.unlink(missing_ok=True)
         return None
+
+
+def extract_best_subtitle(source, target, candidates, video_duration=None, is_tv=False):
+    if has_english_sidecar(target):
+        return None
+    for sub_index, _ in candidates:
+        extracted = extract_subtitle(source, target, sub_index, video_duration=video_duration, is_tv=is_tv)
+        if extracted is not None:
+            return extracted
+    return None
 
 
 def verify_output(tmp_path, expected_duration):
@@ -271,38 +453,61 @@ def convert_file(path, dry_run=False, source_path=None):
         result = {'status': 'failed', 'path': str(path), 'error': str(exc)}
         log_event(result)
         return result
+
+    duration = float((probe.get('format') or {}).get('duration') or 0.0)
+    tv = is_tv_path(path)
     if plan is None:
-        imported_sub = import_bundled_subtitle(source_path, path, dry_run=dry_run)
+        imported_sub = import_bundled_subtitle(
+            source_path, path, dry_run=dry_run, video_duration=duration, is_tv=tv
+        )
         if imported_sub is None and not dry_run:
-            sub_idx = pick_english_subtitle(probe.get('streams') or [])
-            if sub_idx is not None:
-                imported_sub = extract_subtitle(path, path, sub_idx)
+            candidates = pick_subtitle_candidates(probe.get('streams') or [])
+            if candidates:
+                imported_sub = extract_best_subtitle(path, path, candidates, video_duration=duration, is_tv=tv)
+        removed_dup = cleanup_duplicate_unlabeled_srt(path, dry_run=dry_run)
         if imported_sub is not None:
             result = {
                 'status': 'would_import_sub' if dry_run else 'subtitle_imported',
                 'path': str(path),
                 'imported_sub': str(imported_sub),
             }
+            if removed_dup:
+                result['removed_duplicate_srt'] = str(removed_dup)
+            if not dry_run:
+                log_event(result)
+            return result
+        if removed_dup is not None:
+            result = {
+                'status': 'would_remove_duplicate_srt' if dry_run else 'duplicate_srt_removed',
+                'path': str(path),
+                'removed_duplicate_srt': str(removed_dup),
+            }
             if not dry_run:
                 log_event(result)
             return result
         return {'status': 'skipped', 'reason': 'compatible', 'path': str(path)}
+
     summary = {
         'source': str(plan['source']),
         'target': str(plan['target']),
         'video': 'copy' if plan['copy_video'] else f"{plan['video_codec']}->h264_videotoolbox",
         'audio': 'copy' if plan['copy_audio'] else f"{','.join(plan['audio_codecs']) or 'none'}->aac_at",
-        'extract_en_sub': plan['subtitle_index'] is not None,
+        'extract_en_sub': bool(plan['subtitle_candidates']),
     }
     if dry_run:
         return {'status': 'would_convert', **summary}
 
     target = plan['target']
-    tmp_path = target.with_name(f'.{target.stem}.infuse-compat.tmp.mp4')
+    tmp_path = target.with_name(f'.{target.stem}.infuse-compat.tmp')
     ffmpeg = resolve_tool('ffmpeg')
-    extracted_sub = import_bundled_subtitle(source_path, target, dry_run=False)
-    if extracted_sub is None and plan['subtitle_index'] is not None:
-        extracted_sub = extract_subtitle(path, target, plan['subtitle_index'])
+    extracted_sub = import_bundled_subtitle(
+        source_path, target, dry_run=False, video_duration=plan['duration'], is_tv=tv
+    )
+    if extracted_sub is None and plan['subtitle_candidates']:
+        extracted_sub = extract_best_subtitle(
+            path, target, plan['subtitle_candidates'], video_duration=plan['duration'], is_tv=tv
+        )
+    removed_dup = cleanup_duplicate_unlabeled_srt(target, dry_run=False)
 
     cmd = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(path),
            '-map', f"0:{plan['video_index']}"]
@@ -328,6 +533,8 @@ def convert_file(path, dry_run=False, source_path=None):
         if target != path:
             path.unlink(missing_ok=True)
         result = {'status': 'converted', **summary, 'extracted_sub': str(extracted_sub) if extracted_sub else None}
+        if removed_dup:
+            result['removed_duplicate_srt'] = str(removed_dup)
         log_event(result)
         return result
     except Exception as exc:
@@ -345,7 +552,8 @@ def send_request(url, payload, headers, method='POST'):
         pass
 
 
-def notify_services(radarr_movie_id=None, sonarr_series_id=None, refresh_all_arr=False, notify_bazarr=False):
+def notify_services(radarr_movie_id=None, sonarr_series_id=None, refresh_all_arr=False,
+                    notify_bazarr=False, search_bazarr_missing=False):
     try:
         radarr_cfg = ROOT / 'state/radarr/config.xml'
         if radarr_cfg.is_file() and (radarr_movie_id or refresh_all_arr):
@@ -377,12 +585,16 @@ def notify_services(radarr_movie_id=None, sonarr_series_id=None, refresh_all_arr
                 )
                 if match:
                     key = match.group(1).strip("'\"")
-                    if radarr_movie_id:
-                        qs = urllib.parse.urlencode({'radarrid': int(radarr_movie_id), 'action': 'scan-disk'})
-                        send_request(f'http://127.0.0.1:6767/api/movies?{qs}', None, {'X-API-KEY': key}, method='PATCH')
-                    if sonarr_series_id:
-                        qs = urllib.parse.urlencode({'seriesid': int(sonarr_series_id), 'action': 'scan-disk'})
-                        send_request(f'http://127.0.0.1:6767/api/series?{qs}', None, {'X-API-KEY': key}, method='PATCH')
+                    actions = ['scan-disk']
+                    if search_bazarr_missing:
+                        actions.append('search-missing')
+                    for action in actions:
+                        if radarr_movie_id:
+                            qs = urllib.parse.urlencode({'radarrid': int(radarr_movie_id), 'action': action})
+                            send_request(f'http://127.0.0.1:6767/api/movies?{qs}', None, {'X-API-KEY': key}, method='PATCH')
+                        if sonarr_series_id:
+                            qs = urllib.parse.urlencode({'seriesid': int(sonarr_series_id), 'action': action})
+                            send_request(f'http://127.0.0.1:6767/api/series?{qs}', None, {'X-API-KEY': key}, method='PATCH')
         except Exception as exc:
             log_event({'status': 'notify_error', 'service': 'bazarr', 'error': str(exc)})
 
@@ -408,14 +620,15 @@ def process_paths(paths, dry_run=False, radarr_movie_id=None, sonarr_series_id=N
         for idx, path in enumerate(paths):
             src = sources[idx] if idx < len(sources) else None
             results.append(convert_file(path, dry_run=dry_run, source_path=src))
-    changed = [r for r in results if r['status'] in ('converted', 'subtitle_imported')]
-    sub_added = any(r.get('extracted_sub') or r.get('imported_sub') for r in changed)
+    changed = [r for r in results if r['status'] in ('converted', 'subtitle_imported', 'duplicate_srt_removed')]
     if changed and not dry_run:
+        missing_sub = any(not has_english_sidecar(Path(r.get('target') or r['path'])) for r in changed)
         notify_services(
             radarr_movie_id=radarr_movie_id,
             sonarr_series_id=sonarr_series_id,
             refresh_all_arr=refresh_all_arr,
-            notify_bazarr=sub_added,
+            notify_bazarr=True,
+            search_bazarr_missing=missing_sub,
         )
     return results
 
