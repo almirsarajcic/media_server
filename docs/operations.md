@@ -17,9 +17,10 @@ The single system job is `/Library/LaunchDaemons/com.almirsarajcic.media-server.
 ./media-server start
 ./media-server verify
 ./media-server backup
+./media-server stalled-downloads --dry-run
 ```
 
-1. Inspect `status` and `check`. Healthy external operation means `job_domain=system`, `phase=running`, seven app endpoints, six Bonjour publishers, Caddy and the settings-backup worker.
+1. Inspect `status` and `check`. Healthy external operation means `job_domain=system`, `phase=running`, seven app endpoints, six Bonjour publishers, Caddy, and the `settings-backup` and `stalled-downloads` workers.
 2. Use `stop` before maintenance. It terminates owned process groups and confirms a persistent maintenance hold. The supervisor stays loaded, so routine stop/start does not require sudo. The hold survives a supervisor restart.
 3. After maintenance, `start` checks storage, validates the installed and loaded boot job against the runtime path/owner, and releases the hold. It does not reload already-running supervisor code.
 4. Run `verify` for authenticated interfaces, configured acquisition state, retained queue invariants and a real short hardware transcode. Any retained imported torrent identities must stay stopped; unrelated new downloads and recorded intentional removals are allowed. See [verification limits](verification.md).
@@ -85,6 +86,16 @@ Completion requires password-free app content from the home LAN, explicit denial
 ## Import notifications
 
 [Downloads appearing in Jellyfin](imports.md) owns Radarr/Sonarr import notifications, native movie identity sidecars and discovery troubleshooting.
+
+## Stalled download recovery and indexer seeders
+
+The supervisor runs `stalled-downloads` (`./media-server stalled-downloads-loop`) every six hours while external storage is verified and qBittorrent is not held. It tracks actual downloaded bytes (`completed`) per torrent hash in private `state/stalled-downloads.json` (mode `0600`) rather than relying on qBittorrent `last_activity`, which uploads to leechers can reset.
+
+- On first sighting, `last_progress_at` initializes to `min(now, max(added_on, last_activity))`; on later passes it advances only when `completed` increases or the torrent is not in a stalled download state. Hashes removed from qBittorrent are pruned automatically.
+- A torrent is removed only when it is in `stalledDL` or `metaDL`, has `dlspeed == 0` and `progress < 1.0`, has made no byte progress for at least 72 hours, and matches an entry in Radarr or Sonarr's queue. Paused/stopped, completed/seeding, actively downloading, and untracked manual torrents are never touched.
+- Matching queue rows are grouped by `(app, downloadId)` and removed with `removeFromClient=true&blocklist=true&skipRedownload=false` (`DELETE /api/v3/queue/<id>` for a single row, `DELETE /api/v3/queue/bulk` for multi-episode packs) so Radarr/Sonarr blocklists the dead release and searches for a replacement.
+- Inspect or run a one-off pass manually with `./media-server stalled-downloads --dry-run` or `./media-server stalled-downloads --stall-hours 72`.
+- All enabled Radarr and Sonarr indexers enforce `minimumSeeders: 3` to reduce unseeded grabs.
 
 ## Additional proxy sites
 

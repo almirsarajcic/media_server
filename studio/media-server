@@ -398,6 +398,253 @@ def backup_loop():
         time.sleep(delay)
 
 
+STALLED_DOWNLOAD_STATES = frozenset(('stalledDL', 'metaDL'))
+STALLED_DOWNLOAD_INTERVAL = 6 * 3600
+STALLED_DOWNLOAD_DEFAULT_HOURS = 72.0
+
+
+def is_stalled_torrent(torrent):
+    return (
+        str(torrent.get('state') or '') in STALLED_DOWNLOAD_STATES
+        and int(torrent.get('dlspeed') or 0) == 0
+        and float(torrent.get('progress') or 0.0) < 1.0
+    )
+
+
+def _qbittorrent_torrents():
+    import http.cookiejar
+    import urllib.parse
+    import urllib.request
+
+    base = 'http://127.0.0.1:8080'
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    access_path = ROOT / 'state/access.json'
+    if access_path.exists():
+        access = json.loads(access_path.read_text())
+        login = urllib.request.Request(
+            base + '/api/v2/auth/login',
+            data=urllib.parse.urlencode(access).encode(),
+            headers={'Referer': base + '/'},
+        )
+        with opener.open(login, timeout=15) as response:
+            response.read()
+    with opener.open(base + '/api/v2/torrents/info', timeout=15) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, list):
+        raise RuntimeError('qBittorrent torrent list response is invalid')
+    return payload
+
+
+def _arr_api_key(app):
+    import xml.etree.ElementTree as ET
+
+    key = ET.parse(ROOT / 'state' / app / 'config.xml').findtext('ApiKey')
+    if not key:
+        raise RuntimeError(app.capitalize() + ' API key is missing')
+    return key
+
+
+def _arr_queue_records(app):
+    import urllib.parse
+    import urllib.request
+
+    ports = {'radarr': 7878, 'sonarr': 8989}
+    key = _arr_api_key(app)
+    base = f'http://127.0.0.1:{ports[app]}/api/v3/queue?'
+    extra = {'includeMovie': 'true'} if app == 'radarr' else {'includeSeries': 'true'}
+    records = []
+    page = 1
+    while True:
+        query = urllib.parse.urlencode({'page': page, 'pageSize': 100, **extra})
+        request = urllib.request.Request(base + query, headers={'X-Api-Key': key})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read())
+        if not isinstance(payload, dict) or not isinstance(payload.get('records'), list):
+            raise RuntimeError(app.capitalize() + ' queue response is invalid')
+        batch = payload['records']
+        records.extend(batch)
+        total = payload.get('totalRecords', len(records))
+        if not isinstance(total, int) or len(batch) < 100 or page * 100 >= total:
+            break
+        page += 1
+    return records
+
+
+def _arr_remove_queue_items(app, ids):
+    import urllib.parse
+    import urllib.request
+
+    ports = {'radarr': 7878, 'sonarr': 8989}
+    key = _arr_api_key(app)
+    query = urllib.parse.urlencode({
+        'removeFromClient': 'true',
+        'blocklist': 'true',
+        'skipRedownload': 'false',
+    })
+    base = f'http://127.0.0.1:{ports[app]}/api/v3/queue'
+    headers = {'X-Api-Key': key}
+    if len(ids) == 1:
+        url = f'{base}/{ids[0]}?{query}'
+        data = None
+    else:
+        url = f'{base}/bulk?{query}'
+        data = json.dumps({'ids': list(ids)}).encode()
+        headers['Content-Type'] = 'application/json'
+    request = urllib.request.Request(url, data=data, headers=headers, method='DELETE')
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+
+
+def reconcile_stalled_state(torrents, previous_state, now):
+    torrents_by_hash = {}
+    for torrent in torrents:
+        if not isinstance(torrent, dict):
+            continue
+        digest = str(torrent.get('hash') or '').strip().lower()
+        if digest:
+            torrents_by_hash[digest] = torrent
+    updated = {}
+    for digest, torrent in torrents_by_hash.items():
+        completed = int(torrent.get('completed') or 0)
+        stalled = is_stalled_torrent(torrent)
+        prev = previous_state.get(digest) if isinstance(previous_state, dict) else None
+        if isinstance(prev, dict) and isinstance(prev.get('last_progress_at'), (int, float)):
+            prev_completed = int(prev.get('completed') or 0)
+            last_progress_at = float(prev['last_progress_at'])
+            first_seen_at = float(prev.get('first_seen_at', now))
+            if completed > prev_completed or not stalled:
+                last_progress_at = now
+        else:
+            added_on = float(torrent.get('added_on') or 0)
+            last_activity = float(torrent.get('last_activity') or 0)
+            activity_ts = max(added_on, last_activity)
+            last_progress_at = min(now, activity_ts) if activity_ts > 0 else now
+            first_seen_at = now
+        updated[digest] = {
+            'completed': completed,
+            'last_progress_at': last_progress_at,
+            'first_seen_at': first_seen_at,
+        }
+    return updated, torrents_by_hash
+
+
+def stalled_downloads_once(
+    stall_hours=STALLED_DOWNLOAD_DEFAULT_HOURS,
+    dry_run=False,
+    now=None,
+    fetch_torrents=None,
+    fetch_queue=None,
+    remove_queue=None,
+    log=True,
+):
+    if stall_hours <= 0:
+        raise ValueError('Stall window must be positive')
+    now = time.time() if now is None else float(now)
+    state_path = ROOT / 'state/stalled-downloads.json'
+    lock_ctx = contextlib.nullcontext()
+    if not dry_run:
+        lock_path = ROOT / 'state/stalled-downloads.lock'
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = lock_path.open('a')
+        os.fchmod(lock_file.fileno(), 0o600)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        lock_ctx = lock_file
+    with lock_ctx:
+        previous_state = {}
+        if state_path.exists():
+            loaded = json.loads(state_path.read_text())
+            if isinstance(loaded, dict):
+                previous_state = loaded
+        torrents = (fetch_torrents or _qbittorrent_torrents)()
+        updated_state, torrents_by_hash = reconcile_stalled_state(torrents, previous_state, now)
+        grouped = {}
+        lifecycle = load_lifecycle() if fetch_queue is None else None
+        for app in ('radarr', 'sonarr'):
+            if fetch_queue is None:
+                if not (ROOT / 'state' / app / 'config.xml').exists() or service_held(app, lifecycle):
+                    continue
+                records = _arr_queue_records(app)
+            else:
+                records = fetch_queue(app)
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                dl_id = str(record.get('downloadId') or '').strip().lower()
+                if not dl_id or record.get('id') is None:
+                    continue
+                grouped.setdefault((app, dl_id), []).append(record)
+        threshold_seconds = stall_hours * 3600.0
+        tracked_stalled = []
+        actions = []
+        removed_hashes = set()
+        try:
+            for (app, digest), rows in sorted(grouped.items()):
+                torrent = torrents_by_hash.get(digest)
+                if not torrent or not is_stalled_torrent(torrent):
+                    continue
+                entry = updated_state[digest]
+                stalled_seconds = max(0.0, now - entry['last_progress_at'])
+                stalled_hrs = round(stalled_seconds / 3600.0, 1)
+                progress_pct = round(float(torrent.get('progress') or 0.0) * 100.0, 1)
+                ids = sorted({int(r['id']) for r in rows})
+                title = next((str(r.get('title')) for r in rows if r.get('title')), None) or str(torrent.get('name') or digest)
+                info = {
+                    'app': app,
+                    'title': title,
+                    'hash': digest,
+                    'progress_pct': progress_pct,
+                    'stalled_hours': stalled_hrs,
+                    'queue_ids': ids,
+                }
+                tracked_stalled.append(info)
+                if stalled_seconds < threshold_seconds:
+                    continue
+                if dry_run:
+                    action = {**info, 'action': 'would_remove'}
+                    if log:
+                        print(
+                            f'[dry-run] Would remove stalled {app} download: {title} '
+                            f'(hash={digest}, progress={progress_pct}%, stalled={stalled_hrs}h, queue_ids={ids})',
+                            flush=True,
+                        )
+                    actions.append(action)
+                else:
+                    (remove_queue or _arr_remove_queue_items)(app, ids)
+                    removed_hashes.add(digest)
+                    action = {**info, 'action': 'removed'}
+                    if log:
+                        print(
+                            f'Removed stalled {app} download: {title} '
+                            f'(hash={digest}, progress={progress_pct}%, stalled={stalled_hrs}h, queue_ids={ids})',
+                            flush=True,
+                        )
+                    actions.append(action)
+        finally:
+            for digest in removed_hashes:
+                updated_state.pop(digest, None)
+            if not dry_run:
+                save_json(state_path, updated_state, private=True)
+        return {
+            'checked_at': now,
+            'dry_run': dry_run,
+            'stall_hours': stall_hours,
+            'tracked_torrents': len(updated_state),
+            'tracked_stalled': tracked_stalled,
+            'removed': actions,
+        }
+
+
+def stalled_downloads_loop(stall_hours=STALLED_DOWNLOAD_DEFAULT_HOURS):
+    while True:
+        delay = STALLED_DOWNLOAD_INTERVAL
+        try:
+            stalled_downloads_once(stall_hours=stall_hours, dry_run=False, log=True)
+        except Exception as error:
+            print('Stalled download check failed: ' + str(error), flush=True)
+            delay = 60
+        time.sleep(delay)
+
+
 def restore_original_logins():
     """Restore archived Arr user rows offline, without changing native API keys."""
     import sqlite3
@@ -1853,6 +2100,8 @@ def supervise():
                 held_targets = {name for name in app_names if service_held(name, lifecycle)}
                 if profile['mode'] == 'external':
                     services['settings-backup'] = {'command': [PYTHON, str(SCRIPT), 'backup-loop']}
+                    if not service_held('qbittorrent', lifecycle) and 'qbittorrent' not in paused_targets:
+                        services['stalled-downloads'] = {'command': [PYTHON, str(SCRIPT), 'stalled-downloads-loop']}
                 if (ROOT / 'state/imdb-watchlists.json').exists() and not service_held('sonarr', lifecycle) and 'sonarr' not in paused_targets:
                     services['imdb-watchlists'] = {'command': [PYTHON, str(ROOT / 'imdb-watchlists.py')]}
                 services.update(proxy_services())
@@ -1906,7 +2155,7 @@ def supervise():
                          "mdns": {n.removeprefix("mdns-"): p.pid for n, (p, _) in children.items()
                                   if n.startswith("mdns-")},
                          "proxy": {n: p.pid for n, (p, _) in children.items() if n.startswith("proxy-")},
-                         "workers": {n: p.pid for n, (p, _) in children.items() if n in ("settings-backup", "imdb-watchlists")},
+                         "workers": {n: p.pid for n, (p, _) in children.items() if n in ("settings-backup", "imdb-watchlists", "stalled-downloads")},
                          "services": lifecycle_service_status(app_names, children, endpoints, lifecycle, restart_after),
                          "intentional_stops": sorted(held_targets),
                          "control_operation": operation or lifecycle.get('last_result'),
@@ -2130,13 +2379,16 @@ def stop_supervisor():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["packages", "stage", "start", "stop", "run", "check", "status", "storage", "verify", "mdns", "proxy", "headless", "prepare-boot", "backup", "backup-loop", "import-configs", "test-recovery", "solver", "acquisition", "restore-logins", "home-access", "control", "solver-guard"])
+    parser.add_argument("command", choices=["packages", "stage", "start", "stop", "run", "check", "status", "storage", "verify", "mdns", "proxy", "headless", "prepare-boot", "backup", "backup-loop", "stalled-downloads", "stalled-downloads-loop", "import-configs", "test-recovery", "solver", "acquisition", "restore-logins", "home-access", "control", "solver-guard"])
     parser.add_argument("--uuid")
     parser.add_argument("--mountpoint")
     parser.add_argument("--media-root")
     parser.add_argument("--network", help="Actual private IPv4 home subnet, for password-free management")
     parser.add_argument("--interface", default="en1", help="Studio LAN interface for mDNS")
     parser.add_argument("--disable", action="store_true", help="Disable the selected mDNS or proxy feature")
+    parser.add_argument("--dry-run", action="store_true", help="Report stalled downloads without removing or updating state")
+    parser.add_argument("--stall-hours", type=float, default=STALLED_DOWNLOAD_DEFAULT_HOURS,
+                        help="Hours without download progress before removing a stalled torrent (default: 72)")
     parser.add_argument("--service", choices=('media', *MEDIA_SERVICE_IDS), help="Lifecycle target for control")
     parser.add_argument("--action", choices=('start', 'stop', 'restart'), help="Lifecycle action for control")
     parser.add_argument("--timeout", type=int, default=120, help="Control wait limit in seconds (default: 120)")
@@ -2147,6 +2399,12 @@ def main():
     args = parser.parse_args()
     if args.command != 'control' and (args.resume_on_boot or args.restore_temporary):
         parser.error('--resume-on-boot and --restore-temporary are available only for control')
+    if args.command != 'stalled-downloads' and args.dry_run:
+        parser.error('--dry-run is available only for stalled-downloads')
+    if args.command not in ('stalled-downloads', 'stalled-downloads-loop') and args.stall_hours != STALLED_DOWNLOAD_DEFAULT_HOURS:
+        parser.error('--stall-hours is available only for stalled-downloads and stalled-downloads-loop')
+    if args.stall_hours <= 0:
+        parser.error('--stall-hours must be positive')
     if args.command in ('stage', 'headless', 'solver'):
         require_stopped()
     if args.command == 'stage':
@@ -2173,6 +2431,11 @@ def main():
         backup_state(force=True)
     elif args.command == 'backup-loop':
         backup_loop()
+    elif args.command == 'stalled-downloads':
+        result = stalled_downloads_once(stall_hours=args.stall_hours, dry_run=args.dry_run, log=False)
+        print(json.dumps(result, indent=2))
+    elif args.command == 'stalled-downloads-loop':
+        stalled_downloads_loop(stall_hours=args.stall_hours)
     elif args.command == 'test-recovery':
         test_recovery()
     elif args.command == "proxy":

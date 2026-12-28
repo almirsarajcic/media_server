@@ -17,7 +17,7 @@ This repository maintains an existing, host-specific installation. It is not a t
 - [IMDb watchlists](docs/imdb-watchlists.md): private movie lists and local TV bridge.
 - [Compact HD movie policy](docs/movie-download-policy.md): optional profile configuration and rollback.
 - [Apple TV playback](docs/apple-tv-playback.md): tested Swiftfin settings and their verification limits.
-- [Controller](studio/media-server), [storage/startup tests](studio/test_storage_gate.py), [migration tests](studio/test_migration.py) and [runtime tests](studio/test_runtime.py).
+- [Controller](studio/media-server), [storage/startup tests](studio/test_storage_gate.py), [migration tests](studio/test_migration.py), [runtime tests](studio/test_runtime.py) and [stalled-download tests](studio/test_stalled_downloads.py).
 
 ## Architecture
 
@@ -67,6 +67,7 @@ Sonarr/Radarr use Jackett and qBittorrent; Bazarr connects to their APIs/event f
 - Storage failure stops the owned stack. Restoring the correct volume permits automatic recovery. Intentional maintenance stays stopped until explicitly resumed.
 - Acquisition is enabled for tested indexers and download clients. Original catalog records keep their monitoring choices; new monitored additions use the enabled pipeline. The owner removed the imported stopped torrents; verification preserves that decision.
 - Settings backups run daily on the external disk; seven completed snapshots are retained. They are separate from independent/offsite backups.
+- A supervised `stalled-downloads` worker runs every six hours to blocklist and redownload Radarr/Sonarr torrents with zero byte progress for 72 hours, while enabled indexers require `minimumSeeders: 3`. See [Stalled download recovery](docs/operations.md#stalled-download-recovery-and-indexer-seeders).
 - Native dependencies are installed deliberately through the controller. If FlareSolverr fails to start, its recovery process can download and test a matched Chrome for Testing pair. Healthy starts use the working pair already on disk. See [FlareSolverr browser recovery](docs/operations.md#flaresolverr-browser-recovery).
 
 ## Folder map
