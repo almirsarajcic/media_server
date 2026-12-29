@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -442,10 +443,64 @@ def verify_output(tmp_path, expected_duration):
             raise RuntimeError(f'Output duration mismatch: {out_duration:.1f}s vs {expected_duration:.1f}s')
 
 
+def find_sparse_holes(path):
+    """Return (hole_count, hole_bytes) for sparse regions in a file."""
+    st = os.stat(path)
+    size = st.st_size
+    if size == 0:
+        return (0, 0)
+    if hasattr(os, 'SEEK_HOLE') and hasattr(os, 'SEEK_DATA'):
+        try:
+            with open(path, 'rb') as fh:
+                fd = fh.fileno()
+                pos = 0
+                hole_count = 0
+                hole_bytes = 0
+                while pos < size:
+                    hole_start = os.lseek(fd, pos, os.SEEK_HOLE)
+                    if hole_start >= size:
+                        break
+                    try:
+                        data_start = os.lseek(fd, hole_start, os.SEEK_DATA)
+                    except OSError as exc:
+                        if exc.errno == errno.ENXIO:
+                            data_start = size
+                        else:
+                            raise
+                    hole_end = min(data_start, size)
+                    if hole_end > hole_start:
+                        hole_count += 1
+                        hole_bytes += hole_end - hole_start
+                    pos = hole_end
+                return (hole_count, hole_bytes)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+    allocated = st.st_blocks * 512
+    if allocated < size:
+        return (1, size - allocated)
+    return (0, 0)
+
+
 def convert_file(path, dry_run=False, source_path=None):
     path = Path(path)
     if not path.is_file() or path.name.startswith('.'):
         return {'status': 'skipped', 'reason': 'missing', 'path': str(path)}
+    hole_count, hole_bytes = find_sparse_holes(path)
+    if hole_count > 0:
+        log_event({
+            'status': 'corrupt_sparse_holes',
+            'path': str(path),
+            'holes': hole_count,
+            'hole_bytes': hole_bytes,
+        })
+        return {
+            'status': 'failed',
+            'reason': 'corrupt_sparse_holes',
+            'path': str(path),
+            'holes': hole_count,
+            'hole_bytes': hole_bytes,
+        }
     try:
         probe = probe_media(path)
         plan = plan_conversion(path, probe)

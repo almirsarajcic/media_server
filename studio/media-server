@@ -1129,6 +1129,9 @@ def restore_download_preferences():
         values['max_ratio_act'] = config.getint('Preferences', 'Bittorrent\\MaxRatioAction')
         # Removing a completed torrent can race Arr's completed-download import.
         if values['max_ratio_act'] in (1, 3): values['max_ratio_act'] = 0
+    # Enforce POSIX disk I/O (no mmap sparse holes on exFAT/external drives) and recheck on completion.
+    values['disk_io_type'] = 2
+    values['recheck_completed_torrents'] = True
     access = json.loads((ROOT / 'state/access.json').read_text())
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     base = 'http://127.0.0.1:8080'

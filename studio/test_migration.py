@@ -155,6 +155,8 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(preferences['max_ratio'],10)
             self.assertTrue(preferences['max_ratio_enabled'])
             self.assertEqual(preferences['max_ratio_act'],0)
+            self.assertEqual(preferences['disk_io_type'],2)
+            self.assertTrue(preferences['recheck_completed_torrents'])
             self.assertEqual(preferences['web_ui_password'],'native-secret')
             self.assertEqual(preferences['save_path'],'native-path')
             count = len(calls);preferences['dl_limit']=999

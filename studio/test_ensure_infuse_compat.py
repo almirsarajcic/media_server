@@ -341,6 +341,34 @@ class InfuseCompatTests(unittest.TestCase):
             self.assertEqual(len(bazarr_calls), 1)
             self.assertIn('action=scan-disk', bazarr_calls[0])
 
+    def test_find_sparse_holes_passes_intact_and_catches_sparse_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intact = root / 'intact.mp4'
+            intact.write_bytes(b'x' * (256 * 1024))
+            holes, hole_bytes = mod.find_sparse_holes(intact)
+            self.assertEqual((holes, hole_bytes), (0, 0))
+
+            sparse = root / 'sparse.mkv'
+            with open(sparse, 'wb') as fh:
+                fh.truncate(16 * 1024 * 1024)
+                fh.seek(16 * 1024 * 1024)
+                fh.write(b'tail')
+            holes, hole_bytes = mod.find_sparse_holes(sparse)
+            self.assertGreater(holes, 0)
+            self.assertGreater(hole_bytes, 0)
+
+            events = []
+            with patch.object(mod, 'log_event', side_effect=events.append), \
+                 patch.object(mod, 'probe_media', side_effect=AssertionError('should not probe sparse file')):
+                result = mod.convert_file(sparse)
+            self.assertEqual(result['status'], 'failed')
+            self.assertEqual(result['reason'], 'corrupt_sparse_holes')
+            self.assertEqual(result['holes'], holes)
+            self.assertEqual(result['hole_bytes'], hole_bytes)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]['status'], 'corrupt_sparse_holes')
+
 
 if __name__ == '__main__':
     unittest.main()
