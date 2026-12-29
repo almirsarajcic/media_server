@@ -131,7 +131,7 @@ For diagnosis, start at `./media-server status` and inspect `flaresolverr_recove
 
 ## qBittorrent POSIX disk I/O and sparse-hole guard
 
-To prevent mmap-induced sparse holes on external exFAT storage, `restore_download_preferences()` enforces `disk_io_type: 2` (`Session\DiskIOType=Posix`) and `recheck_completed_torrents: true` (`Advanced\RecheckOnCompletion=true`). Before accepting or converting any arrival, `ensure-infuse-compat.py` runs `find_sparse_holes(path)` (`SEEK_HOLE`/`SEEK_DATA`, with `st_blocks * 512 < st_size` fallback) and rejects any file with `hole_count > 0` (`status: corrupt_sparse_holes`, `reason: corrupt_sparse_holes`) without baking corrupted frames into `.mp4`. Verify storage and controller health with `~/.local/share/media-server/media-server check`, and trigger a torrent recheck via qBittorrent `POST /api/v2/torrents/recheck` when needed.
+To prevent mmap-induced sparse holes on external macOS APFS storage, `restore_download_preferences()` enforces `disk_io_type: 2` (`Session\DiskIOType=Posix`) and `recheck_completed_torrents: true` (`Advanced\RecheckOnCompletion=true`). Before accepting or converting any arrival, `ensure-infuse-compat.py` runs `find_sparse_holes(path)` (`SEEK_HOLE`/`SEEK_DATA`, with `st_blocks * 512 < st_size` fallback) and rejects any file with `hole_count > 0` (`status: corrupt_sparse_holes`, `reason: corrupt_sparse_holes`) without baking corrupted frames into `.mp4`. Verify storage and controller health with `~/.local/share/media-server/media-server check`, and trigger a torrent recheck via qBittorrent `POST /api/v2/torrents/recheck` when needed.
 
 ## Browser-cached Arr root folders after owner migration
 
